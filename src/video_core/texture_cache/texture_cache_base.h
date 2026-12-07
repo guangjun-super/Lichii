@@ -473,7 +473,7 @@ public:
 
     /// Find a framebuffer with the currently bound render targets
     /// UpdateRenderTargets should be called before this
-    Framebuffer* GetFramebuffer();
+    Framebuffer* GetFramebuffer(u8 color_slots = 0xff);
 
     /// Whether render target `index` was first written in an earlier frame: a target the title
     /// draws every frame, rather than one it fills once (Eglantine #874).
@@ -822,6 +822,7 @@ private:
     bool feedback_depth_dirty = true;
     FramebufferId last_framebuffer_id{};
     u64 last_framebuffer_serial = 0;
+    u8 last_framebuffer_color_slots{};
 
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;
