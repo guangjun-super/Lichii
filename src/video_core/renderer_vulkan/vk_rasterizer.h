@@ -524,6 +524,7 @@ private:
     u32 last_integer_targets{};
     /// The render targets' formats the integer mask above was taken from
     u64 last_target_formats{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags dynamic_state_mask{};
     VideoCommon::OotNetwork::BypassState oot_network_bypass;
     /// Mesh emulation diagnostics with a task program: one draw's distribution arguments.
     struct {
@@ -669,7 +670,7 @@ private:
     template <typename Size>
     bool BackTakesInvalidation(std::span<const std::pair<DAddr, Size>> ranges,
                                VideoCommon::GpuSplit::InvalSite site, VideoCommon::CacheType rest,
-                               bool gpu_written = false);
+                               bool gpu_written = false, bool already_stamped = false);
     /// The back (EDEN_NX2_RENDER_GATHER_E): a gather's uploads into GPU-written buffer data.
     VideoCommon::CommandArena gather_commands;
     /// The back (EDEN_NX2_RENDER_LIST_WORDS_E): whether it records a list word snapshot or owed
@@ -742,6 +743,27 @@ private:
         Maxwell::PrimitiveTopology topology{};
     };
     UnlentLookup unlent_lookup;
+    /// Ensures `engine.render_view_writes` exists with Vulkan's dynamic-features-aware KeyMask.
+    void EnsureRenderViewWrites(Tegra::Engines::Maxwell3D& engine);
+
+    /// Engine whose vertex buffer bindings GPURender's shadow cache currently holds.
+    const Tegra::Engines::Maxwell3D* unlent_vb_engine{};
+    const Tegra::Engines::Maxwell3D* vertex_repack_engine{};
+    std::array<u64, Tegra::Engines::Maxwell3D::Regs::NUM_REGS / 64> vulkan_key_mask{};
+    /// Last 16 single-page device addresses verified clean across all page filters and GPU-written map.
+    struct CleanInvalGens {
+        u64 pipe_gen{~u64{0}};
+        u64 tex_gen{~u64{0}};
+        u64 qry_gen{~u64{0}};
+        u64 gpu_gen{~u64{0}};
+        bool operator==(const CleanInvalGens&) const = default;
+    };
+    CleanInvalGens clean_inval_gens{};
+    std::array<DAddr, 16> clean_inval_pages{};
+    u32 clean_inval_count{};
+    u32 clean_inval_next{};
+    /// GPURender's currently bound channel address space (updated by posted BindChannel).
+    Tegra::MemoryManager* render_gpu_memory{};
     /// With EDEN_NX2_RENDER_VERIFY_EVERY: the vertex input recorded last and its tick.
     VideoCommon::VertexInputKey recorded_input_key;
     u64 recorded_input_tick{};

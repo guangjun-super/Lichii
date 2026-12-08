@@ -39,6 +39,7 @@
 #include "video_core/texture_cache/pending_download.h"
 #include "common/thread_worker.h"
 #include "video_core/compatible_formats.h"
+#include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/engines/fermi_2d.h"
@@ -414,6 +415,32 @@ public:
     /// Get the sampler id from the graphics/compute descriptor table in the specified index
     SamplerId GetSamplerId(u32 index, bool compute);
 
+    [[nodiscard]] u64 FrameTick() const noexcept {
+        return frame_tick;
+    }
+
+    [[nodiscard]] u64 SamplingChangeSerial() const noexcept {
+        return g_sampling_change_serial.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] const void* GraphicsImageTableKey() const noexcept {
+        return &channel_state->graphics_image_table;
+    }
+    [[nodiscard]] u64 GraphicsImageTableChanges() const noexcept {
+        return channel_state->graphics_image_table.changes;
+    }
+    [[nodiscard]] const void* GpuMemoryKey() const noexcept {
+        return gpu_memory;
+    }
+    using ImageSnapshot = typename DescriptorTable<Tegra::Texture::TICEntry, ImageViewId>::Snapshot;
+
+    [[nodiscard]] bool CaptureGraphicsImages(std::span<const ImageViewInOut> views,
+                                             ImageSnapshot& snapshot) const;
+
+    [[nodiscard]] bool GraphicsImagesMatch(const ImageSnapshot& snapshot) const noexcept {
+        return channel_state->graphics_image_table.MatchesSnapshot(*gpu_memory, snapshot);
+    }
+
     /// The graphics sampler table GetSamplerId(index, false) reads, and its binding generation.
     [[nodiscard]] const void* GraphicsSamplerTableKey() const noexcept {
         return &channel_state->graphics_sampler_table;
@@ -474,6 +501,10 @@ public:
     /// Find a framebuffer with the currently bound render targets
     /// UpdateRenderTargets should be called before this
     Framebuffer* GetFramebuffer(u8 color_slots = 0xff);
+
+    [[nodiscard]] u64 RenderTargetsSerial() const noexcept {
+        return render_targets_serial;
+    }
 
     /// Whether render target `index` was first written in an earlier frame: a target the title
     /// draws every frame, rather than one it fills once (Eglantine #874).
@@ -592,6 +623,16 @@ public:
 
     /// Prepare an image to be used
     void PrepareImage(ImageId image_id, bool is_modification, bool invalidate);
+
+    /// Forget armed read-trap bookkeeping for pages disarmed or uncached externally.
+    void ForgetReadTraps(DAddr cpu_addr, u64 size) {
+        if (size == 0 || cpu_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Subtract(begin, end - begin);
+    }
 
     Common::SpinRecursiveMutex mutex;
 
@@ -816,6 +857,7 @@ private:
     u32 rt_active_mask = 0;
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
+    bool has_failed_render_target = false;
     Churn churn;
     u64 image_view_removal_serial = 0;
     u64 feedback_render_targets_serial = 0;
@@ -1013,6 +1055,9 @@ private:
     struct BufferDownload {
         GPUVAddr address;
         size_t size;
+        size_t row_bytes{};
+        size_t row_pitch{};
+        u32 rows{};
     };
 
     using PendingDownload = PendingImageDownload<Image>;
@@ -1098,6 +1143,33 @@ private:
     } upload_trace;
     Tegra::Texture::UnswizzleWorker unswizzle_worker;
 
+    /// Arms fine-grained read traps for GPU-modified image memory so reactive flushing does not
+    /// need blanket read protection on read-only cached pages.
+    void ArmReadTraps(DAddr cpu_addr, u64 size) {
+        if (size == 0 || cpu_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Arm(begin, end - begin, [this](DAddr part, u64 part_size) {
+            device_memory.ArmReadTraps(part, part_size);
+        });
+    }
+
+    void ArmImageReadTraps(ImageBase& image) {
+        if (False(image.flags & ImageFlagBits::Tracked)) {
+            return;
+        }
+        if (False(image.flags & ImageFlagBits::Sparse)) {
+            ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
+            return;
+        }
+        ForEachSparseSegment(image,
+                             [this]([[maybe_unused]] GPUVAddr gpu_addr, DAddr cpu_addr,
+                                    size_t size) { ArmReadTraps(cpu_addr, size); });
+    }
+
+    ReadTrapTracker read_trapped_ranges;
     u64 modification_tick = 0;
     u64 frame_tick = 0;
 

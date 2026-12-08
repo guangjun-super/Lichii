@@ -593,7 +593,9 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
     };
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
-        FinishReadsBefore(dev_addr_base, copy_amount, unsafe);
+        if (VideoCore::g_read_downloads.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+            FinishReadsBefore(dev_addr_base, copy_amount, unsafe);
+        }
         split.StampWrite(dev_addr_base, copy_amount, VideoCommon::GpuSplit::Writer::Block);
         if (!unsafe) {
             rasterizer->PrepareRegionWrite(dev_addr_base, copy_amount, which);
@@ -611,7 +613,9 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
     };
     auto mapped_big = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
-        FinishReadsBefore(dev_addr_base, copy_amount, unsafe);
+        if (VideoCore::g_read_downloads.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+            FinishReadsBefore(dev_addr_base, copy_amount, unsafe);
+        }
         split.StampWrite(dev_addr_base, copy_amount, VideoCommon::GpuSplit::Writer::Block);
         if (!unsafe) {
             rasterizer->PrepareRegionWrite(dev_addr_base, copy_amount, which);
@@ -665,21 +669,29 @@ void MemoryManager::WriteWordsCached(GPUVAddr gpu_dest_addr, const u32* words, s
     }
 }
 
-void MemoryManager::WriteConstantBufferData(DAddr device_addr, const void* data, std::size_t size) {
-    FinishReadsBefore(device_addr, size, true);
+void MemoryManager::WriteConstantBufferData(DAddr device_addr, const void* data, std::size_t size,
+                                            u8* single_page_ptr) {
+    if (VideoCore::g_read_downloads.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+        FinishReadsBefore(device_addr, size, true);
+    }
     VideoCommon::GpuSplit::Get().StampWrite(device_addr, size,
                                             VideoCommon::GpuSplit::Writer::ConstantData);
-    const auto* src = static_cast<const u8*>(data);
-    for (DAddr address = device_addr; address < device_addr + size;) {
-        const std::size_t amount = (std::min<std::size_t>)(
-            device_addr + size - address, Core::DEVICE_PAGESIZE - (address & Core::DEVICE_PAGEMASK));
-        if (u8* const physical = memory.GetPointer<u8>(address)) {
-            std::memcpy(physical, src, amount);
-        } else {
-            memory.WriteKept(address, src, amount);
+    if (single_page_ptr != nullptr) [[likely]] {
+        std::memcpy(single_page_ptr, data, size);
+    } else {
+        const auto* src = static_cast<const u8*>(data);
+        for (DAddr address = device_addr; address < device_addr + size;) {
+            const std::size_t amount = (std::min<std::size_t>)(
+                device_addr + size - address,
+                Core::DEVICE_PAGESIZE - (address & Core::DEVICE_PAGEMASK));
+            if (u8* const physical = memory.GetPointer<u8>(address)) {
+                std::memcpy(physical, src, amount);
+            } else {
+                memory.WriteKept(address, src, amount);
+            }
+            address += amount;
+            src += amount;
         }
-        address += amount;
-        src += amount;
     }
     if (!constant_buffer_writes.empty()) {
         auto& [last, last_size] = constant_buffer_writes.back();

@@ -173,6 +173,11 @@ public:
 
     /// FinishForHostRead without the wait: submits, and returns the tick to wait for.
     u64 SubmitForHostRead();
+    /// SubmitForHostRead for GPURender unlent read downloads: RecordListPageCopiesDirect already
+    /// switched outside render pass and emitted the host-read barrier without touching BufferArena.
+    u64 SubmitUnlentHostRead();
+    /// Deferred variant of SubmitUnlentHostRead for speculative early downloads (Scheduler::DeferFlush).
+    u64 QueueUnlentHostRead();
 
     /// SubmitForHostRead without the submission: the copies go with the GPU thread's next one, as
     /// a fence's do (Scheduler::DeferFlush). Returns the tick they go in.
@@ -221,6 +226,11 @@ public:
     /// can be superseded while both records still belong to the recording thread's chunk.
     void CopyListPageBatch(std::vector<VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,
                            std::source_location location = std::source_location::current());
+    /// GPURender: records list-page copies with pre/post copy barriers directly on the scheduler
+    /// behind an unlent compute dispatch without touching BufferArena::queued or its clock.
+    void RecordListPageCopiesDirect(
+        std::span<const VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,
+        std::source_location location = std::source_location::current());
 
     void PostCopyBarrier();
 
@@ -230,6 +240,9 @@ public:
                          u32 base_vertex, VkBuffer buffer, u32 offset, u32 size);
 
     void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count);
+
+    [[nodiscard]] bool HasQuadIndexCapacity(PrimitiveTopology topology,
+                                            u32 required_indices) const noexcept;
 
     bool WidensUint8IndicesOnHost() const {
         return device.IsMoltenVK() && !device.IsExtIndexTypeUint8Supported();

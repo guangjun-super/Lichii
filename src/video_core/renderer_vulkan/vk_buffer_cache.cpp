@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "video_core/buffer_cache/buffer_cache_base.h"
+#include "video_core/gpu_split.h"
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -214,9 +215,15 @@ public:
 
     virtual ~QuadIndexBuffer() = default;
 
+    [[nodiscard]] bool HasCapacity(u32 required_indices) const noexcept {
+        return buffer && required_indices <= num_indices;
+    }
+
     void UpdateBuffer(u32 num_indices_) {
-        while (!retired_buffers.empty() && scheduler.IsFree(retired_buffers.front().first)) {
-            retired_buffers.erase(retired_buffers.begin());
+        if (VideoCommon::GpuSplit::OwnsScheduler()) {
+            while (!retired_buffers.empty() && scheduler.IsFree(retired_buffers.front().first)) {
+                retired_buffers.erase(retired_buffers.begin());
+            }
         }
         if (num_indices_ <= num_indices) {
             return;
@@ -598,7 +605,7 @@ void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
     // back for it rather than waiting for the back's next submission. If the back has stopped,
     // nothing else uses the scheduler and Wait submits it.
     if (!scheduler.IsSubmitted(tick) && VideoCommon::GpuSplit::Get().Active() &&
-        !VideoCommon::GpuSplit::OnBackThread()) {
+        !VideoCommon::GpuSplit::OwnsScheduler()) {
         VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::ListSubmitWait};
         if (!scheduler.WaitSubmitted(tick)) {
             scheduler.Wait(tick);
@@ -628,6 +635,18 @@ u64 BufferCacheRuntime::SubmitForHostRead() {
     return scheduler.Flush();
 }
 
+u64 BufferCacheRuntime::SubmitUnlentHostRead() {
+    return scheduler.Flush();
+}
+
+u64 BufferCacheRuntime::QueueUnlentHostRead() {
+    const u64 tick = scheduler.CurrentTick();
+    if (!scheduler.DeferFlush()) {
+        scheduler.Flush();
+    }
+    return tick;
+}
+
 u64 BufferCacheRuntime::QueueForHostRead() {
     const BufferArena::ImmediateScope immediate{arena};
     arena.OutsideRenderPass();
@@ -648,7 +667,7 @@ void BufferCacheRuntime::WaitForHostRead(u64 tick) {
     // A queued tick may not be submitted yet. Only the split's back submits: other threads ask it
     // to, as for fences (InnerFence::Wait). On the back, and once it has stopped, Wait submits it.
     if (!scheduler.IsSubmitted(tick) && VideoCommon::GpuSplit::Get().Active() &&
-        !VideoCommon::GpuSplit::OnBackThread() && scheduler.WaitSubmitted(tick)) {
+        !VideoCommon::GpuSplit::OwnsScheduler() && scheduler.WaitSubmitted(tick)) {
         master.Wait(tick);
     } else {
         scheduler.Wait(tick);
@@ -764,6 +783,42 @@ void BufferCacheRuntime::CopyListPageBatch(std::vector<VideoCommon::Nx2ListPageC
     VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::ListCopiesSuperseded, superseded);
 }
 
+void BufferCacheRuntime::RecordListPageCopiesDirect(
+    std::span<const VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,
+    std::source_location location) {
+    if (copies.empty()) {
+        return;
+    }
+    boost::container::small_vector<VideoCommon::Nx2ListPageCopy<VkBuffer>, 4> batch(copies.begin(),
+                                                                                    copies.end());
+    const size_t count = batch.size();
+    scheduler.RequestOutsideRenderPassOperationContext(location);
+    scheduler.Record([batch = std::move(batch)](vk::CommandBuffer cmdbuf) {
+        constexpr VkMemoryBarrier pre_barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        constexpr VkMemoryBarrier post_barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask =
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, pre_barrier);
+        for (const auto& copy : batch) {
+            const VkBufferCopy region = MakeBufferCopy(copy.region);
+            cmdbuf.CopyBuffer(copy.src, copy.dst, region);
+        }
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER_HOST, 0, post_barrier);
+    }, location);
+    Scheduler::CountCopy(count, location);
+}
+
 void BufferCacheRuntime::PostCopyBarrier() {
     arena.OutsideRenderPass();
     arena.CopyBarrier(BufferArena::Barrier::PostCopy);
@@ -860,6 +915,17 @@ void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 fir
         quad_strip_index_buffer->UpdateBuffer(first + count);
         quad_strip_index_buffer->BindBuffer(first);
     }
+}
+
+bool BufferCacheRuntime::HasQuadIndexCapacity(PrimitiveTopology topology,
+                                              u32 required_indices) const noexcept {
+    if (topology == PrimitiveTopology::Quads) {
+        return quad_array_index_buffer && quad_array_index_buffer->HasCapacity(required_indices);
+    }
+    if (topology == PrimitiveTopology::QuadStrip) {
+        return quad_strip_index_buffer && quad_strip_index_buffer->HasCapacity(required_indices);
+    }
+    return false;
 }
 
 void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride) {

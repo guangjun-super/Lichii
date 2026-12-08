@@ -73,6 +73,50 @@ struct Nx2ListPageCopy {
     bool superseded{};
 };
 
+template <typename Handle>
+struct Nx2UnlentListCopy {
+    Handle src{};
+    DAddr page{};
+    u64 src_offset{};
+    u32 page_offset{};
+    u32 size{};
+    u64 writes{};
+};
+
+template <typename Handle>
+struct Nx2UnlentReadCopy {
+    Handle src{};
+    BufferCopy region{}; ///< src_offset in src buffer; dst_offset relative to staging start
+};
+
+template <typename AsyncBuffer>
+struct Nx2PendingReadTick {
+    std::atomic<u64> tick{0}; ///< 0 = pending on GPURender, ~0 = cancelled, else submitted tick
+    AsyncBuffer staging{};
+};
+
+template <typename Handle, typename AsyncBuffer>
+struct Nx2UnlentReadDownload {
+    boost::container::small_vector<Nx2UnlentReadCopy<Handle>, 4> copies;
+    u64 total_size_bytes{};
+    std::shared_ptr<Nx2PendingReadTick<AsyncBuffer>> pending;
+    bool early{};
+
+    Nx2UnlentReadDownload() = default;
+    Nx2UnlentReadDownload(Nx2UnlentReadDownload&&) noexcept = default;
+    Nx2UnlentReadDownload& operator=(Nx2UnlentReadDownload&&) noexcept = default;
+    Nx2UnlentReadDownload(const Nx2UnlentReadDownload&) = delete;
+    Nx2UnlentReadDownload& operator=(const Nx2UnlentReadDownload&) = delete;
+
+    ~Nx2UnlentReadDownload() {
+        // If GPURender stops before playing a posted read download, wake any waiter.
+        if (pending && pending->tick.load(std::memory_order_relaxed) == 0) {
+            pending->tick.store(~u64{0}, std::memory_order_release);
+            pending->tick.notify_all();
+        }
+    }
+};
+
 using VideoCore::Surface::PixelFormat;
 using namespace Common::Literals;
 
@@ -488,8 +532,35 @@ public:
     [[nodiscard]] bool HasEarlyDownloads() const {
         return !early_pages.empty();
     }
+    /// Drops queued speculative early-download pages (actual CPU reads still flush on demand).
+    void DropEarlyDownloads() {
+        early_pages.clear();
+    }
     /// True when it recorded copies, which the GPU completes at `tick` (the caller submits).
     bool Nx2CopyListPages(u64 tick, bool batch_compute = false);
+    /// GPUBack: resolves collected list-copy requests to value-copied buffer handles/offsets so
+    /// GPURender can record the staging copies after an unlent dispatch without lending.
+    template <typename Handle>
+    boost::container::small_vector<Nx2UnlentListCopy<Handle>, 4> Nx2TakeUnlentListCopies();
+    /// GPURender: records resolved list-page copies directly on the scheduler after an unlent
+    /// dispatch and publishes their staging buffers and ticks under nx2_list_mutex.
+    template <typename Handle>
+    bool Nx2PlayUnlentListCopies(std::span<const Nx2UnlentListCopy<Handle>> copies, u64 tick);
+    [[nodiscard]] bool HasReadChecks() const {
+        return ReadChecks();
+    }
+    /// GPUBack: prepares a buffer-only DownloadMemoryForRead without touching the scheduler, so
+    /// GPURender can record the staging copy and submit without parking GPUBack.
+    template <typename Handle>
+    Nx2UnlentReadDownload<Handle, Async_Buffer> PrepareUnlentReadDownload(DAddr device_addr,
+                                                                          u64 size);
+    /// GPUBack: prepares queued early downloads after an unlent dispatch without lending.
+    template <typename Handle>
+    Nx2UnlentReadDownload<Handle, Async_Buffer> PrepareUnlentEarlyDownload();
+    /// GPURender: allocates staging, records copies and submits/queues on the scheduler without
+    /// touching buffer_cache.mutex.
+    template <typename Handle>
+    void PlayUnlentReadDownload(const Nx2UnlentReadDownload<Handle, Async_Buffer>& download);
     enum class Nx2ListRead { Unknown, Copied, Synced, NeedsSync, Pending };
     /// Front thread: Synced when guest memory holds the page `device_addr` lies in (flushed and
     /// written by no GPU work since), else Copied with `out` filled from the copy of its last
@@ -515,13 +586,20 @@ public:
     /// ranges, and no GPU-modified range on the pages it visits.
     [[nodiscard]] bool DownloadsNothing(DAddr device_addr, u64 size) {
         if constexpr (USE_MEMORY_MAPS) {
-            if (download_cpu_read_ranges) {
+            if (download_cpu_read_ranges.load(std::memory_order_relaxed)) {
                 return false;
             }
         }
         const DAddr begin = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
         const DAddr end = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
         return !IsRegionGpuModified(begin, end - begin);
+    }
+
+    [[nodiscard]] bool HasDeferredCpuReadRanges() const noexcept {
+        if constexpr (USE_MEMORY_MAPS) {
+            return download_cpu_read_ranges.load(std::memory_order_acquire);
+        }
+        return false;
     }
 
     /// Whether every byte the bound compute storage and texture buffers would mark GPU-written
@@ -623,6 +701,7 @@ public:
     bool any_buffer_uploaded = false;
     /// Indirectly read banks of native programs already uploaded this frame.
     std::unordered_set<DAddr> native_indirect_uniforms_this_frame;
+    DAddr last_native_indirect_addr{~DAddr{0}};
 
 private:
     template <typename Mask, typename Func>
@@ -891,6 +970,10 @@ private:
 
     /// Records the early downloads of the pages written since their last one (`mutex` held).
     void RecordEarlyDownloads();
+    template <typename Handle>
+    Nx2UnlentReadDownload<Handle, Async_Buffer> PrepareUnlentDownloadRanges(
+        std::span<const std::pair<DAddr, u64>> ranges, bool early,
+        std::span<const std::pair<DAddr, u64>> extra = {});
 
     void DeleteBuffer(BufferId buffer_id, bool do_not_mark = false);
 
@@ -1108,14 +1191,14 @@ private:
         }();
         if (AsyncBufferDownloads()) {
             uncommitted_gpu_modified_ranges.Add(device_addr, size);
+            ArmReadTraps(device_addr, size);
             return;
         }
         if (!exact) {
             if (memory_tracker.IsRegionPreflushable(device_addr, size)) {
                 uncommitted_gpu_modified_ranges.Add(device_addr, size);
-            } else {
-                ArmReadTraps(device_addr, size);
             }
+            ArmReadTraps(device_addr, size);
             return;
         }
         const DAddr end = device_addr + size;
@@ -1128,9 +1211,7 @@ private:
                 queued += upper - lower;
             }
         });
-        if (queued < size) {
-            ArmReadTraps(device_addr, size);
-        }
+        ArmReadTraps(device_addr, size);
         if (Nx2DownloadTrace::g_enabled && queued != 0) [[unlikely]] {
             Nx2DownloadTrace::Queued(device_addr, size, queued);
         }
@@ -1152,7 +1233,7 @@ private:
     /// Ranges the guest CPU read after GPU writes. A read that must flush downloads the GPU
     /// writes in all of them, so the reads that usually follow it find nothing left to flush.
     Common::RangeSet<DAddr> cpu_read_ranges;
-    bool download_cpu_read_ranges{};
+    std::atomic<bool> download_cpu_read_ranges{};
     Common::RangeSet<DAddr> gpu_modified_ranges;
     std::deque<Common::RangeSet<DAddr>> committed_gpu_modified_ranges;
 
@@ -1228,6 +1309,7 @@ private:
     struct ReadDownload {
         u64 tick{}; ///< The submission with the copies
         Async_Buffer staging{};
+        std::shared_ptr<Nx2PendingReadTick<Async_Buffer>> pending;
         /// src_offset: the device address copied; dst_offset: where it is in `staging`.
         boost::container::small_vector<BufferCopy, 4> copies;
         /// Still to write to guest memory: a newer value there (ClearDownload) takes its bytes
@@ -1243,6 +1325,7 @@ private:
         /// Recorded right after a GPU write, before any read (RecordEarlyDownloads)
         bool early{};
     };
+    bool ResolvePendingReadDownload(ReadDownload& download);
     /// Oldest first, and written to guest memory in that order: none lands over newer bytes.
     std::deque<ReadDownload> read_downloads;
     std::function<bool(DAddr, u64)> read_run_page_allowed;
